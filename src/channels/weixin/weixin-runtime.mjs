@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises';
+import { basename } from 'node:path';
+
 import { createWeixinDiagnostics } from './connection-error.mjs';
 import { DEFAULT_WEIXIN_MAX_MESSAGE_CHARS, WeixinApiError, rejectedProviderResponse, splitWeixinText } from './weixin-api.mjs';
 import { chunkMarkdownText } from '../shared/markdown-chunks.mjs';
@@ -79,6 +82,38 @@ function delay(ms, signal) {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+async function resolveProactiveFile({ filePath, file } = {}) {
+  if (filePath !== undefined) {
+    const path = nonEmptyString(filePath);
+    if (!path) throw new TypeError('filePath must be a non-empty string');
+    try {
+      return { fileName: basename(path), bytes: await readFile(path) };
+    } catch (cause) {
+      const error = new Error('无法读取微信主动发送的文件。', { cause });
+      error.code = 'artifact-unreadable';
+      throw error;
+    }
+  }
+  if (!file || typeof file !== 'object' || Array.isArray(file)) {
+    throw new TypeError('file or filePath is required');
+  }
+  const fileName = nonEmptyString(file.fileName) ?? nonEmptyString(file.name);
+  const rawBytes = file.bytes ?? file.content ?? file.data;
+  const bytes = Buffer.isBuffer(rawBytes)
+    ? rawBytes
+    : rawBytes instanceof Uint8Array
+      ? Buffer.from(rawBytes)
+      : typeof rawBytes === 'string'
+        ? Buffer.from(rawBytes)
+        : null;
+  if (!fileName || !bytes) throw new TypeError('file requires fileName and bytes');
+  return { ...file, fileName, bytes };
 }
 
 export function orderWeixinMessages(messages) {
@@ -421,13 +456,114 @@ export class WeixinRuntime {
     const chunks = format === 'markdown'
       ? chunkMarkdownText(text, this.#maxMessageChars)
       : splitWeixinText(text, this.#maxMessageChars);
+    let contextlessFallback = false;
     for (const [chunkIndex, chunk] of chunks.entries()) {
       sendSignal.throwIfAborted();
-      await this.#sendTrackedText({
+      const result = await this.#sendTrackedText({
         toUserId, text: chunk, signal: sendSignal,
         fullText: text, chunkIndex, chunkCount: chunks.length,
       });
+      if (result?.contextlessFallback === true) contextlessFallback = true;
     }
-    return { sent: true };
+    return {
+      sent: true,
+      ...(contextlessFallback ? { contextlessFallback: true } : {}),
+    };
+  }
+
+  async sendProactiveFile(target, {
+    filePath,
+    file,
+    caption,
+    format = 'plain',
+    signal,
+  } = {}) {
+    const toUserId = typeof target?.route?.toUserId === 'string'
+      ? target.route.toUserId.trim() : '';
+    if (target?.kind !== 'user' || !toUserId) {
+      const error = new TypeError('Invalid Weixin proactive delivery target');
+      error.code = 'invalid-target';
+      throw error;
+    }
+    if (!this.#status.ready || !this.#abortController) {
+      const error = new Error('Weixin runtime is not connected');
+      error.code = 'bot-not-connected';
+      throw error;
+    }
+    const sendSignal = signal ?? this.#abortController.signal;
+    sendSignal.throwIfAborted();
+    const upload = await resolveProactiveFile({ filePath, file });
+    sendSignal.throwIfAborted();
+    const captionText = typeof caption === 'string' ? caption : '';
+    if (captionText.trim()) {
+      const chunks = format === 'markdown'
+        ? chunkMarkdownText(captionText, this.#maxMessageChars)
+        : splitWeixinText(captionText, this.#maxMessageChars);
+      for (const [chunkIndex, chunk] of chunks.entries()) {
+        sendSignal.throwIfAborted();
+        await this.#sendTrackedText({
+          toUserId, text: chunk, signal: sendSignal,
+          fullText: captionText, chunkIndex, chunkCount: chunks.length,
+        });
+      }
+    }
+    const sentAt = Date.now();
+    const contextToken = this.#state.contextTokenFor?.(toUserId);
+    let result;
+    try {
+      result = await this.#api.sendFile({
+        baseUrl: this.#config.baseUrl,
+        token: this.#token,
+        toUserId,
+        file: upload,
+        contextToken,
+        signal: sendSignal,
+      });
+    } catch (cause) {
+      if (sendSignal.aborted) throw cause;
+      const error = weixinSendError(cause, {
+        baseUrl: this.#config.baseUrl,
+        text: captionText || upload.fileName,
+        chunk: upload.fileName,
+        chunkIndex: 0,
+        chunkCount: 1,
+        maxMessageChars: this.#maxMessageChars,
+        contextToken,
+      });
+      const definitivelyNotDelivered = new Set([
+        'send-rejected',
+        'artifact-provider-rejected',
+        'artifact-permission-required',
+        'artifact-too-large',
+        'artifact-rate-limited',
+        'artifact-unreadable',
+        'artifact-upload-timeout',
+        'artifact-provider-unavailable',
+        'artifact-invalid',
+      ]).has(cause?.code);
+      const failure = setLastMessageFailure(this.#status,
+        channelDeliveryFailure(error, { uncertain: !definitivelyNotDelivered }),
+        weixinSendFailureOptions(error, { proactive: true }));
+      this.#logger.warn?.(`[dsh-weixin] proactive file delivery failed [${failure.referenceId}]: ${failure.message}`);
+      throw error;
+    }
+    if (this.#status.lastMessageError?.reason === 'WEIXIN_SEND_FAILED') {
+      clearLastMessageFailure(this.#status);
+    }
+    try {
+      await this.#state.rememberOutboundMessage?.({
+        toUserId,
+        text: captionText.trim() ? captionText : upload.fileName,
+        sentAt,
+        completedAt: Date.now(),
+        providerMessageIds: providerMessageIdsFor(result),
+      });
+    } catch (error) {
+      this.#logger.warn?.('[dsh-weixin] failed to remember an outbound file:', error);
+    }
+    return {
+      sent: true,
+      ...(result?.contextlessFallback === true ? { contextlessFallback: true } : {}),
+    };
   }
 }

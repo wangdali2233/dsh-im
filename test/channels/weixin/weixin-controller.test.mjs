@@ -51,6 +51,7 @@ function runtimeFactory({ failStart = false, startError, lastMessageError = null
   const runtimes = [];
   const connectionTests = [];
   const proactiveSends = [];
+  const proactiveFiles = [];
   const createRuntime = async ({ config, token }) => {
     let ready = false;
     const runtime = {
@@ -76,11 +77,15 @@ function runtimeFactory({ failStart = false, startError, lastMessageError = null
         proactiveSends.push({ botId: config.botId, target, text, options });
         return { sent: true };
       },
+      async sendProactiveFile(target, options) {
+        proactiveFiles.push({ botId: config.botId, target, options });
+        return { sent: true };
+      },
     };
     runtimes.push(runtime);
     return runtime;
   };
-  return { runtimes, connectionTests, proactiveSends, createRuntime };
+  return { runtimes, connectionTests, proactiveSends, proactiveFiles, createRuntime };
 }
 
 test('confirmed QR login stores bot_token only in credentials and starts a redacted account', async () => {
@@ -153,6 +158,15 @@ test('confirmed QR login stores bot_token only in credentials and starts a redac
     target,
     text: '主动投递',
     options: {},
+  });
+  assert.deepEqual(
+    await controller.sendProactiveFile(completed.botId, target, { filePath: '/tmp/report.txt' }),
+    { sent: true },
+  );
+  assert.deepEqual(runtimes.proactiveFiles[0], {
+    botId: completed.botId,
+    target,
+    options: { filePath: '/tmp/report.txt' },
   });
 
   await controller.deleteBot(completed.botId);

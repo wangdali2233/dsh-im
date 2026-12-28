@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WeixinStateStore } from '../../../src/channels/weixin/state-store.mjs';
@@ -343,6 +343,111 @@ test('proactive long plain text reuses Weixin splitting without adding Markdown 
     assert.ok(sends.length > 1);
     assert.ok(sends.every((chunk) => chunk.length <= 1_800));
     assert.equal(sends.join(''), text);
+  } finally { await runtime.stop(); }
+});
+
+test('proactive file sends caption chunks before uploading the file and remembers the delivery', async () => {
+  const sends = [];
+  const files = [];
+  const remembered = [];
+  const runtime = new WeixinRuntime({
+    api: {
+      notifyStart: async () => {}, notifyStop: async () => {},
+      sendText: async (request) => { sends.push(request); return { ret: 0 }; },
+      sendFile: async (request) => { files.push(request); return { messageId: 'file-1' }; },
+      getUpdates: ({ signal }) => abortable(new Promise(() => {}), signal),
+    },
+    config: { botId: 'bot', baseUrl: 'https://ilinkai.weixin.qq.com/', ownerUserId: 'owner' },
+    token: 'login', harness: { ensureRunning: async () => true },
+    state: {
+      getUpdatesBuf: () => '', contextTokenFor: () => 'fresh-context',
+      rememberOutboundMessage: async (message) => remembered.push(message),
+    },
+    logger: { warn() {}, error() {} },
+  });
+  await runtime.start();
+  try {
+    const caption = '**caption**';
+    const result = await runtime.sendProactiveFile(
+      { kind: 'user', route: { toUserId: 'owner' } },
+      {
+        file: { fileName: 'report.txt', bytes: Buffer.from('file-body') },
+        caption,
+        format: 'markdown',
+      },
+    );
+    assert.deepEqual(result, { sent: true });
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].text, caption);
+    assert.equal(sends[0].contextToken, 'fresh-context');
+    assert.equal(files.length, 1);
+    assert.equal(files[0].toUserId, 'owner');
+    assert.equal(files[0].contextToken, 'fresh-context');
+    assert.equal(files[0].file.fileName, 'report.txt');
+    assert.equal(files[0].file.bytes.toString(), 'file-body');
+    assert.equal(remembered.at(-1).text, caption);
+    assert.deepEqual(remembered.at(-1).providerMessageIds, ['file-1']);
+  } finally { await runtime.stop(); }
+});
+
+test('proactive file reads a filePath and reports a contextless fallback', async () => {
+  const files = [];
+  const root = await mkdtemp(join(tmpdir(), 'dsh-weixin-file-'));
+  const path = join(root, 'result.txt');
+  await writeFile(path, 'path-body');
+  const runtime = new WeixinRuntime({
+    api: {
+      notifyStart: async () => {}, notifyStop: async () => {},
+      sendText: async () => ({ ret: 0 }),
+      sendFile: async (request) => {
+        files.push(request);
+        return { messageId: 'file-2', contextlessFallback: true };
+      },
+      getUpdates: ({ signal }) => abortable(new Promise(() => {}), signal),
+    },
+    config: { botId: 'bot', baseUrl: 'https://ilinkai.weixin.qq.com/', ownerUserId: 'owner' },
+    token: 'login', harness: { ensureRunning: async () => true },
+    state: { getUpdatesBuf: () => '' },
+    logger: { warn() {}, error() {} },
+  });
+  await runtime.start();
+  try {
+    const result = await runtime.sendProactiveFile(
+      { kind: 'user', route: { toUserId: 'owner' } },
+      { filePath: path },
+    );
+    assert.deepEqual(result, { sent: true, contextlessFallback: true });
+    assert.equal(files[0].file.fileName, 'result.txt');
+    assert.equal(files[0].file.bytes.toString(), 'path-body');
+  } finally { await runtime.stop(); }
+});
+
+test('proactive file failure is recorded without leaking the file content', async () => {
+  const runtime = new WeixinRuntime({
+    api: {
+      notifyStart: async () => {}, notifyStop: async () => {},
+      sendText: async () => ({ ret: 0 }),
+      sendFile: async () => {
+        throw new WeixinApiError('send-rejected', 'private-provider-response', { providerCode: '-2' });
+      },
+      getUpdates: ({ signal }) => abortable(new Promise(() => {}), signal),
+    },
+    config: { botId: 'bot', baseUrl: 'https://ilinkai.weixin.qq.com/', ownerUserId: 'owner' },
+    token: 'login', harness: { ensureRunning: async () => true },
+    state: { getUpdatesBuf: () => '', contextTokenFor: () => 'private-context' },
+    logger: { warn() {}, error() {} },
+  });
+  await runtime.start();
+  try {
+    await assert.rejects(runtime.sendProactiveFile(
+      { kind: 'user', route: { toUserId: 'owner' } },
+      { file: { fileName: 'secret-name.txt', bytes: Buffer.from('private-body') } },
+    ), (error) => error.code === 'send-rejected' && error.providerCode === '-2');
+    const failure = runtime.status.lastMessageError;
+    assert.equal(failure.reason, 'WEIXIN_SEND_FAILED');
+    assert.match(failure.message, /provider=-2/);
+    assert.match(failure.message, /contextToken=yes/);
+    assert.doesNotMatch(JSON.stringify(failure), /private-body|private-provider-response|private-context/);
   } finally { await runtime.stop(); }
 });
 

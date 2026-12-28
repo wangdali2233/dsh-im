@@ -114,6 +114,12 @@ test('rejected Weixin mirrors remain unconfirmed even if the bot reconnects succ
     assert.doesNotMatch(account.lastMessageError.message, /prepare failed|mock-login|saved-context|mock-owner/);
     assert.deepEqual(state.snapshot().recentOutboundMessages, []);
   }
-  // No blind retry and no orphaned answer after a rejected input mirror.
-  assert.deepEqual(sends, [[owner, 'Q1', 'saved-context'], [owner, 'Q2', 'saved-context']]);
+  // Each rejected mirror retries once without the context token; neither
+  // failure is recorded as an accepted outbound message or an orphaned answer.
+  assert.deepEqual(sends, [
+    [owner, 'Q1', 'saved-context'],
+    [owner, 'Q1', undefined],
+    [owner, 'Q2', 'saved-context'],
+    [owner, 'Q2', undefined],
+  ]);
 });

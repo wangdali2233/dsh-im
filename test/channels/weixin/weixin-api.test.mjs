@@ -333,6 +333,105 @@ test('sendText does not retry failures that may already have been delivered', as
   }
 });
 
+test('sendText retries ret=-2 without context_token while preserving the client id', async () => {
+  const bodies = [];
+  const api = createWeixinApi({
+    fetchImpl: async (url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return jsonResponse(bodies.length === 1 ? { ret: -2 } : { ret: 0 });
+    },
+  });
+
+  const result = await api.sendText({
+    baseUrl: 'https://ilinkai.weixin.qq.com',
+    token: 'host-only-token',
+    toUserId: 'wx-user',
+    text: 'Harness reply',
+    contextToken: 'stale-context',
+  });
+
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].msg.context_token, 'stale-context');
+  assert.equal(bodies[1].msg.context_token, undefined);
+  assert.equal(bodies[0].msg.client_id, bodies[1].msg.client_id);
+  assert.equal(result.contextlessFallback, true);
+  assert.deepEqual(result.providerMessageIds, [bodies[0].msg.client_id]);
+});
+
+test('sendText sends without a context token and does not mark a normal success', async () => {
+  const bodies = [];
+  const api = createWeixinApi({
+    fetchImpl: async (url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return jsonResponse({ ret: 0 });
+    },
+  });
+
+  const result = await api.sendText({
+    baseUrl: 'https://ilinkai.weixin.qq.com',
+    token: 'host-only-token',
+    toUserId: 'wx-user',
+    text: 'Harness reply',
+  });
+
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].msg.context_token, undefined);
+  assert.equal(result.contextlessFallback, undefined);
+});
+
+test('sendText reports a failed contextless fallback after exactly one retry', async () => {
+  const bodies = [];
+  const api = createWeixinApi({
+    fetchImpl: async (url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return jsonResponse({ ret: -2 });
+    },
+  });
+
+  await assert.rejects(
+    api.sendText({
+      baseUrl: 'https://ilinkai.weixin.qq.com',
+      token: 'host-only-token',
+      toUserId: 'wx-user',
+      text: 'Harness reply',
+      contextToken: 'stale-context',
+    }),
+    (error) => error.code === 'send-rejected'
+      && error.providerCode === '-2'
+      && error.contextlessFallback === true,
+  );
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].msg.client_id, bodies[1].msg.client_id);
+});
+
+test('sendText honors DSH_WEIXIN_CONTEXT_FALLBACK=off', async () => {
+  const previous = process.env.DSH_WEIXIN_CONTEXT_FALLBACK;
+  process.env.DSH_WEIXIN_CONTEXT_FALLBACK = 'off';
+  try {
+    let attempts = 0;
+    const api = createWeixinApi({
+      fetchImpl: async () => {
+        attempts += 1;
+        return jsonResponse({ ret: -2 });
+      },
+    });
+    await assert.rejects(
+      api.sendText({
+        baseUrl: 'https://ilinkai.weixin.qq.com',
+        token: 'host-only-token',
+        toUserId: 'wx-user',
+        text: 'Harness reply',
+        contextToken: 'stale-context',
+      }),
+      (error) => error.code === 'send-rejected' && error.providerCode === '-2',
+    );
+    assert.equal(attempts, 1);
+  } finally {
+    if (previous === undefined) delete process.env.DSH_WEIXIN_CONTEXT_FALLBACK;
+    else process.env.DSH_WEIXIN_CONTEXT_FALLBACK = previous;
+  }
+});
+
 test('sendText stops retrying when the caller aborts during the back-off', async () => {
   const controller = new AbortController();
   let attempts = 0;
@@ -979,6 +1078,35 @@ test('native video preserves HTTP 429 without issuing another upload or send', a
   );
   assert.equal(calls.filter(path => path.endsWith('/getuploadurl')).length, 1);
   assert.equal(calls.filter(path => path.endsWith('/sendmessage')).length, 1);
+});
+
+test('sendFile retries ret=-2 without context_token and reuses the uploaded media', async () => {
+  const paths = [];
+  const messages = [];
+  const fetchFile = weixinFileFetch(async (url, init) => {
+    const body = JSON.parse(init.body);
+    messages.push(body);
+    return jsonResponse(messages.length === 1 ? { ret: -2 } : { ret: 0 });
+  });
+  const api = createWeixinApi({
+    fetchImpl: async (url, init) => {
+      paths.push(new URL(url).pathname);
+      return fetchFile(url, init);
+    },
+  });
+
+  const result = await api.sendFile(weixinFileRequest({
+    contextToken: 'stale-context',
+  }));
+
+  assert.equal(paths.filter(path => path.endsWith('/getuploadurl')).length, 1);
+  assert.equal(paths.filter(path => path === '/c2c/upload').length, 1);
+  assert.equal(paths.filter(path => path.endsWith('/sendmessage')).length, 2);
+  assert.equal(messages[0].msg.context_token, 'stale-context');
+  assert.equal(messages[1].msg.context_token, undefined);
+  assert.equal(messages[0].msg.client_id, messages[1].msg.client_id);
+  assert.deepEqual(messages[0].msg.item_list[0].file_item.media, messages[1].msg.item_list[0].file_item.media);
+  assert.equal(result.contextlessFallback, true);
 });
 
 test('sendFile maps definitive sendmessage rejection statuses without treating them as uncertain', async (t) => {

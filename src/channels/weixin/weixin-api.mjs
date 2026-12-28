@@ -24,6 +24,7 @@ const WEIXIN_CDN_UPLOAD_RETRIES = 3;
 const WEIXIN_TEXT_SEND_RETRY_DELAYS_MS = [400, 1_200];
 const WEIXIN_CDN_UPLOAD_IDLE_TIMEOUT_MS = 60_000;
 const WEIXIN_CDN_UPLOAD_CHUNK_BYTES = 64 * 1024;
+const CONTEXT_FALLBACK_DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
 const WEIXIN_MESSAGE_ID_TIMESTAMP_SHIFT = 22n;
 const WEIXIN_MESSAGE_ID_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
 const WEIXIN_MESSAGE_ID_MAX_FUTURE_MS = 24 * 60 * 60 * 1_000;
@@ -52,6 +53,15 @@ function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+// A stale context_token is optional on iLink's sendmessage API. Retrying the
+// same client_id without the token can recover messages that would otherwise
+// fail with `ret=-2 prepare failed`.
+function contextlessFallbackEnabled() {
+  const value = process.env.DSH_WEIXIN_CONTEXT_FALLBACK;
+  if (value === undefined) return true;
+  return !CONTEXT_FALLBACK_DISABLED_VALUES.has(String(value).trim().toLowerCase());
+}
+
 function safeProviderCode(value) {
   const code = value === undefined || value === null ? null : String(value).trim();
   return code && /^-?[A-Za-z0-9_.:-]{1,160}$/.test(code) ? code : undefined;
@@ -60,6 +70,7 @@ function safeProviderCode(value) {
 function preserveArtifactMetadata(target, source) {
   if (Number.isInteger(source?.status)) target.status = source.status;
   if (source?.providerCode !== undefined) target.providerCode = source.providerCode;
+  if (source?.contextlessFallback === true) target.contextlessFallback = true;
   return target;
 }
 
@@ -608,40 +619,61 @@ export function createWeixinApi({ fetchImpl = fetch, uploadFetchImpl = fetchImpl
       aes_key: Buffer.from(aesKey.toString('hex')).toString('base64'),
       encrypt_type: 1,
     };
-    let response;
-    try {
-      response = await requestJson(fetchImpl, {
-        method: 'POST',
-        baseUrl,
-        endpoint: 'ilink/bot/sendmessage',
-        token,
-        signal,
-        body: {
-          msg: {
-            from_user_id: '',
-            to_user_id: recipient,
-            client_id: clientId,
-            message_type: 2,
-            message_state: 2,
-            item_list: [createItem({ file, media, ciphertextSize, rawMd5 })],
-            ...(nonEmptyString(contextToken) ? { context_token: contextToken.trim() } : {}),
-            ...(nonEmptyString(runId) ? { run_id: runId.trim() } : {}),
+    const contextTokenValue = nonEmptyString(contextToken);
+    const sendMessage = async (contextTokenValueForSend) => {
+      try {
+        return await requestJson(fetchImpl, {
+          method: 'POST',
+          baseUrl,
+          endpoint: 'ilink/bot/sendmessage',
+          token,
+          signal,
+          body: {
+            msg: {
+              from_user_id: '',
+              to_user_id: recipient,
+              client_id: clientId,
+              message_type: 2,
+              message_state: 2,
+              item_list: [createItem({ file, media, ciphertextSize, rawMd5 })],
+              ...(nonEmptyString(contextTokenValueForSend)
+                ? { context_token: contextTokenValueForSend }
+                : {}),
+              ...(nonEmptyString(runId) ? { run_id: runId.trim() } : {}),
+            },
+            base_info: baseInfo(),
           },
-          base_info: baseInfo(),
-        },
-      });
-    } catch (error) {
-      throw classifyWeixinFinalDeliveryError(error, signal);
+        });
+      } catch (error) {
+        throw classifyWeixinFinalDeliveryError(error, signal);
+      }
+    };
+    let response = await sendMessage(contextTokenValue);
+    let sendRejection = rejectedProviderResponse(response);
+    let contextlessFallback = false;
+    if (sendRejection === '-2' && contextTokenValue && contextlessFallbackEnabled()) {
+      contextlessFallback = true;
+      try {
+        response = await sendMessage(null);
+        sendRejection = rejectedProviderResponse(response);
+      } catch (error) {
+        error.contextlessFallback = true;
+        throw error;
+      }
     }
-    const sendRejection = rejectedProviderResponse(response);
     if (sendRejection) {
-      throw weixinArtifactError(new WeixinApiError(
+      const rejection = new WeixinApiError(
         'send-rejected',
         '微信服务拒绝了文件消息。',
         { providerCode: sendRejection },
-      ));
+      );
+      if (contextlessFallback) rejection.contextlessFallback = true;
+      throw weixinArtifactError(rejection);
     }
-    return { messageId: clientId };
+    return {
+      messageId: clientId,
+      ...(contextlessFallback ? { contextlessFallback: true } : {}),
+    };
   }
 
   return Object.freeze({
@@ -760,7 +792,8 @@ export function createWeixinApi({ fetchImpl = fetch, uploadFetchImpl = fetchImpl
       const content = nonEmptyString(text);
       if (!recipient || !content) throw new TypeError('toUserId and text are required');
       const clientId = `dsh-weixin-${randomUUID()}`;
-      const response = await requestTextSend(fetchImpl, () => ({
+      const contextTokenValue = nonEmptyString(contextToken);
+      const request = (tokenForSend) => ({
         method: 'POST',
         baseUrl,
         endpoint: 'ilink/bot/sendmessage',
@@ -774,23 +807,38 @@ export function createWeixinApi({ fetchImpl = fetch, uploadFetchImpl = fetchImpl
             message_type: 2,
             message_state: 2,
             item_list: [{ type: 1, text_item: { text: content } }],
-            ...(nonEmptyString(contextToken) ? { context_token: contextToken.trim() } : {}),
+            ...(tokenForSend ? { context_token: tokenForSend } : {}),
             ...(nonEmptyString(runId) ? { run_id: runId.trim() } : {}),
           },
           base_info: baseInfo(),
         },
-      }), { signal });
-      const sendRejection = rejectedProviderResponse(response);
+      });
+      let response = await requestTextSend(fetchImpl, () => request(contextTokenValue), { signal });
+      let sendRejection = rejectedProviderResponse(response);
+      let contextlessFallback = false;
+      if (sendRejection === '-2' && contextTokenValue && contextlessFallbackEnabled()) {
+        contextlessFallback = true;
+        try {
+          response = await requestTextSend(fetchImpl, () => request(null), { signal });
+          sendRejection = rejectedProviderResponse(response);
+        } catch (error) {
+          error.contextlessFallback = true;
+          throw error;
+        }
+      }
       if (sendRejection) {
-        throw new WeixinApiError(
+        const rejection = new WeixinApiError(
           'send-rejected',
           '微信服务拒绝了回复消息。',
           { providerCode: sendRejection },
         );
+        if (contextlessFallback) rejection.contextlessFallback = true;
+        throw rejection;
       }
       return {
         ...(response && typeof response === 'object' ? response : {}),
         providerMessageIds: [clientId],
+        ...(contextlessFallback ? { contextlessFallback: true } : {}),
       };
     },
 
